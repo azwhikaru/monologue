@@ -1,0 +1,129 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version (e.g. 0.2.0)"
+        required: true
+        type: string
+      notes:
+        description: "Optional release notes"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Validate version input
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+          if ($raw -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semver version: '$raw'. Expected format like 0.2.0"
+          }
+          "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Sync version across manifests
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+
+          $pkgPath = "package.json"
+          $pkg = Get-Content $pkgPath -Raw
+          $pkg = [regex]::Replace($pkg, '("version"\s*:\s*")[^"]+(")', "`${1}$ver`${2}", 1)
+          Set-Content -Path $pkgPath -Value $pkg -NoNewline -Encoding UTF8
+
+          $tauriPath = "src-tauri/tauri.conf.json"
+          $tauri = Get-Content $tauriPath -Raw
+          $tauri = [regex]::Replace($tauri, '("version"\s*:\s*")[^"]+(")', "`${1}$ver`${2}", 1)
+          Set-Content -Path $tauriPath -Value $tauri -NoNewline -Encoding UTF8
+
+          $cargoPath = "src-tauri/Cargo.toml"
+          $cargo = Get-Content $cargoPath -Raw
+          $cargo = [regex]::Replace($cargo, '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$ver`${2}", 1)
+          Set-Content -Path $cargoPath -Value $cargo -NoNewline -Encoding UTF8
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Compute build metadata
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $time = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          "MONOLOGUE_GIT_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MONOLOGUE_BUILD_CHANNEL=stable" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MONOLOGUE_BUILD_TIME=$time" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Tauri release
+        run: npx tauri build
+
+      - name: Collect release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" -Destination "release-assets/"
+          Copy-Item "src-tauri/target/release/bundle/msi/*.msi" -Destination "release-assets/"
+          Get-ChildItem release-assets
+
+      - name: Commit version bump and tag
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+          $status = git status --porcelain
+          if ($status) {
+            git commit -m "chore(release): $tag [skip ci]"
+            git push origin main
+          }
+          git tag -a $tag -m "Release $tag"
+          git push origin $tag
+
+      - name: Publish official GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $userNotes = @"
+          ${{ inputs.notes }}
+          "@.Trim()
+          $assets = Get-ChildItem "release-assets/*" | ForEach-Object { $_.FullName }
+          if ($userNotes) {
+            gh release create $tag @assets --title "Monologue $tag" --notes "$userNotes" --latest
+          } else {
+            gh release create $tag @assets --title "Monologue $tag" --generate-notes --latest
+          }
